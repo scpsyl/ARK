@@ -1,0 +1,43 @@
+\documentclass[sigplan,nonacm,balance=false]{acmart}
+
+% ACM SIGPLAN proceedings format. Per the official 2026 CFPs, SOSP, EuroSys,
+% ASPLOS and EuroMLSys all use acmart with the [sigplan] option (NOT sigconf):
+%   SOSP 2026    \documentclass[sigplan,10pt]{acmart}
+%   EuroSys 2026 \documentclass[sigplan,twocolumn,review,anonymous]{acmart}
+%   ASPLOS       \documentclass[sigplan,nonacm]{acmart}
+% nonacm + the lines below strip ACM-specific copyright/reference furniture so
+% the template compiles cleanly for a generic (non-camera-ready) submission.
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+
+\begin{document}
+
+\title{Paper Title}
+
+\author{Anonymous Author(s)}
+\affiliation{%
+  \institution{Anonymous Institution}
+  \country{}
+}
+
+\begin{abstract}
+Abstract text goes here.
+\end{abstract}
+
+\maketitle
+
+\section{Introduction}
+
+\section{Related Work}
+
+\section{Method}
+
+\section{Experiments}
+
+\section{Conclusion}
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}

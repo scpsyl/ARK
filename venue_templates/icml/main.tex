@@ -1,0 +1,61 @@
+\documentclass{article}
+
+% ICML 2026. Recommended figure/typesetting packages:
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+% Make hyperref and algorithmic cooperate:
+\newcommand{\theHalgorithm}{\arabic{algorithm}}
+
+% Blind review version (style file strips author info automatically):
+\usepackage{icml2026}
+
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+
+\icmltitlerunning{Paper Title}
+
+\begin{document}
+
+\twocolumn[
+\icmltitle{Paper Title}
+
+\icmlsetsymbol{equal}{*}
+
+\begin{icmlauthorlist}
+\icmlauthor{Anonymous Author(s)}{anon}
+\end{icmlauthorlist}
+
+\icmlaffiliation{anon}{Anonymous Institution}
+
+\icmlkeywords{Machine Learning, ICML}
+
+\vskip 0.3in
+]
+
+% Must go after the closing ] of \twocolumn[...]; required even if empty.
+\printAffiliationsAndNotice{}
+
+\begin{abstract}
+Abstract text goes here.
+\end{abstract}
+
+\section{Introduction}
+
+\section{Related Work}
+
+\section{Method}
+
+\section{Experiments}
+
+\section{Conclusion}
+
+\bibliography{references}
+\bibliographystyle{icml2026}
+
+\end{document}

@@ -1,0 +1,604 @@
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+from abc import ABC, abstractmethod
+from typing import Optional, Tuple
+from pathlib import Path
+
+# ── Blocking-command watchdog ─────────────────────────────
+# Executables that will block forever waiting for user input.
+# Matched against argv[0] basename only — never against arguments/prompts.
+_BLOCKING_EXECUTABLES = frozenset({
+    "tail", "watch", "top", "htop", "less", "more", "vi", "vim", "nano", "emacs",
+})
+
+# tail -f is the only non-basename check needed (tail itself is fine without -f)
+_TAIL_FOLLOW_RE = re.compile(r"(?:^|\s)-[a-zA-Z]*[fF]|--follow(?:\s|$)")
+
+def _get_descendant_pids(parent_pid: int) -> list:
+    """Get all descendant PIDs of a process (children, grandchildren, etc.)."""
+    try:
+        result = subprocess.run(
+            ["pgrep", "-P", str(parent_pid)],
+            capture_output=True, text=True, timeout=5,
+        )
+        children = [int(p) for p in result.stdout.strip().split() if p.isdigit()]
+        all_descendants = list(children)
+        for child in children:
+            all_descendants.extend(_get_descendant_pids(child))
+        return all_descendants
+    except Exception:
+        return []
+
+def _kill_blocking_descendants(parent_pid: int, log_fn=None) -> int:
+    """Find and kill any blocking descendant processes. Returns count killed."""
+    killed = 0
+    for pid in _get_descendant_pids(parent_pid):
+        try:
+            cmdline_path = Path(f"/proc/{pid}/cmdline")
+            if not cmdline_path.exists():
+                continue
+            # Split on null bytes to get argv list; check only argv[0] basename
+            # so prompt text embedded as arguments never triggers a false positive.
+            argv = cmdline_path.read_bytes().split(b'\x00')
+            argv = [a.decode(errors='replace') for a in argv if a]
+            if not argv:
+                continue
+            exe_name = Path(argv[0]).name
+            is_blocking = exe_name in _BLOCKING_EXECUTABLES
+            # tail is only blocking when -f / -F / --follow is present
+            if exe_name == "tail":
+                rest = " ".join(argv[1:])
+                is_blocking = bool(_TAIL_FOLLOW_RE.search(rest))
+            if is_blocking:
+                os.kill(pid, signal.SIGTERM)
+                killed += 1
+                if log_fn:
+                    display = " ".join(argv)[:80]
+                    log_fn(f"  Watchdog killed blocking process (PID {pid}): {display}", "WARN")
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    return killed
+
+class _BlockingCommandWatchdog:
+    """Background thread that periodically scans for and kills blocking child processes."""
+    def __init__(self, parent_pid: int, log_fn=None, interval: int = 30, grace_seconds: int = 60):
+        self._parent_pid = parent_pid
+        self._log_fn = log_fn
+        self._interval = interval
+        self._grace_seconds = grace_seconds
+        self._stop = threading.Event()
+        self._thread = None
+        self._violation_time: float | None = None
+
+    def start(self):
+        self._stop.clear()
+        self._violation_time = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+    def _escalate(self) -> bool:
+        """SIGTERM the parent's process group. Returns True if signal sent."""
+        try:
+            pgid = os.getpgid(self._parent_pid)
+        except (ProcessLookupError, PermissionError):
+            return False
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+            if self._log_fn:
+                self._log_fn(
+                    f"  Watchdog escalating: parent PID {self._parent_pid} still "
+                    f"blocked {self._grace_seconds}s after banned command — "
+                    f"SIGTERM process group",
+                    "WARN",
+                )
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+
+    def _run(self):
+        # Wait a bit before first check — give the agent time to start
+        if self._stop.wait(timeout=self._interval):
+            return
+        while not self._stop.wait(timeout=self._interval):
+            killed = _kill_blocking_descendants(self._parent_pid, self._log_fn)
+            if killed and self._violation_time is None:
+                self._violation_time = time.monotonic()
+            if (self._violation_time is not None
+                    and time.monotonic() - self._violation_time >= self._grace_seconds):
+                if self._escalate():
+                    return
+
+def kill_process_tree(pid: int):
+    """Kill a process and all its descendants (including the process itself)."""
+    # First try to kill the entire process group
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    # Also kill individual descendants in case pgid differs
+    descendants = _get_descendant_pids(pid)
+    for child_pid in reversed(descendants):
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    # Kill the process itself
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+class AgentCLI(ABC):
+    def __init__(self, model_name: str, model_variant: Optional[str] = None):
+        self.model_name = model_name
+        self.model_variant = model_variant
+        
+    @abstractmethod
+    def build_command(self, prompt: str, path_boundary: str, code_dir: Path) -> list:
+        pass
+
+    def build_env(self, code_dir: Optional[Path] = None) -> dict:
+        # ARK_GITHUB_PAT (and GITHUB_TOKEN) are orchestrator-only credentials
+        # used for auto-push; they must NEVER reach the autonomous agent
+        # sandbox, so they are stripped from the inherited environment here.
+        _strip = {"CLAUDECODE", "GEMINI_API_KEY", "GOOGLE_API_KEY", "ARK_GITHUB_PAT", "GITHUB_TOKEN"}
+        return {k: v for k, v in os.environ.items() if k not in _strip}
+
+    def execute(self, prompt: str, path_boundary: str, code_dir: Path, timeout: int,
+                log_fn=None, on_event=None, env=None) -> Tuple[int, str, str, int, bool]:
+        """Run the CLI, streaming stdout, and return
+        (returncode, stdout, stderr, elapsed_seconds, timeout_expired).
+
+        ``stdout`` is the full concatenated stream (identical to the old
+        ``communicate()`` result), so ``parse_output`` and every caller are
+        unaffected. The new ``on_event`` callback, if given, is invoked with each
+        raw stdout line *as it arrives* — the substrate for the live step log and
+        the circuit breaker. ``env`` lets the caller pass a sandbox environment
+        (e.g. with intervention wrappers prepended to PATH); defaults to
+        ``build_env()``.
+        """
+        cmd = self.build_command(prompt, path_boundary, code_dir)
+        env = env if env is not None else self.build_env(code_dir)
+
+        start_time = time.time()
+
+        process = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,                     # line-buffered for live streaming
+            cwd=str(code_dir),
+            env=env,
+            start_new_session=True,
+        )
+
+        watchdog = _BlockingCommandWatchdog(process.pid, log_fn=log_fn)
+        watchdog.start()
+
+        # Hard-timeout killer: fires even if the process emits no output at all
+        # (a plain read loop could otherwise block forever on a silent hang).
+        timeout_expired = {"v": False}
+        finished = threading.Event()
+
+        def _deadline_killer():
+            if finished.wait(timeout=timeout):
+                return
+            timeout_expired["v"] = True
+            kill_process_tree(process.pid)
+
+        killer = threading.Thread(target=_deadline_killer, daemon=True)
+        killer.start()
+
+        # Drain stderr on a side thread so a full stderr pipe can't deadlock the
+        # stdout read loop.
+        stderr_chunks: list = []
+
+        def _to_str(raw):
+            return raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else raw
+
+        def _drain_stderr():
+            try:
+                if process.stderr:
+                    for line in process.stderr:
+                        stderr_chunks.append(_to_str(line))
+            except Exception:
+                pass
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        err_thread.start()
+
+        stdout_lines: list = []
+        try:
+            if process.stdout:
+                for raw in process.stdout:
+                    line = _to_str(raw)
+                    stdout_lines.append(line)
+                    if on_event:
+                        try:
+                            if on_event(line) == "ABORT":
+                                kill_process_tree(process.pid)
+                                break
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+        # stdout closed → process is ending (or was just killed by the deadline).
+        try:
+            process.wait(timeout=10)
+        except Exception:
+            kill_process_tree(process.pid)
+        finished.set()
+        killer.join(timeout=2)
+        watchdog.stop()
+        err_thread.join(timeout=2)
+
+        elapsed = int(time.time() - start_time)
+        rc = process.returncode if process.returncode is not None else -1
+        return rc, "".join(stdout_lines), "".join(stderr_chunks), elapsed, timeout_expired["v"]
+
+class OpenHandsCLI(AgentCLI):
+    """Drive the official OpenHands headless CLI (`openhands --headless --json`).
+
+    OpenHands runs the full autonomous coding-agent loop (read/edit files, run
+    bash) and routes to any provider via its internal LiteLLM. This single class
+    replaces the old per-provider ClaudeCLI/GeminiCLI/CodexCLI — one code path
+    for every model.
+
+    ``model_variant`` carries the LiteLLM model string, e.g.
+    ``anthropic/claude-sonnet-4-6`` / ``gemini/gemini-2.5-flash`` /
+    ``openai/gpt-5``. The prefix selects which API key env var to forward.
+    """
+
+    def _llm_model(self) -> str:
+        return self.model_variant or self.model_name
+
+    def build_command(self, prompt: str, path_boundary: str, code_dir: Path) -> list:
+        # OpenHands has no system-prompt flag; fold the path restriction into the
+        # task text (same approach the old Gemini/Codex CLIs used).
+        # --override-with-envs is REQUIRED for headless mode to honour the LLM_*
+        # env vars set in build_env() (verified in Phase 0 — without it they are
+        # silently ignored).
+        task = f"[SYSTEM RULE] {path_boundary}\n\n{prompt}"
+        return [
+            "openhands", "--headless", "--json", "--override-with-envs",
+            "-t", task,
+        ]
+
+    def build_env(self, code_dir: Optional[Path] = None) -> dict:
+        # Resolve the provider's key via the shared <PROVIDER>_API_KEY convention
+        # (llm_lite.provider_key_env) so ANY OpenHands/LiteLLM provider works,
+        # not just the mainstream three.
+        from ark.llm_lite import provider_key_env
+        env = super().build_env()
+        model = self._llm_model()
+        env["LLM_MODEL"] = model
+        provider = model.split("/", 1)[0] if "/" in model else ""
+        key = os.environ.get(provider_key_env(provider)) if provider else None
+        if key:
+            env["LLM_API_KEY"] = key
+        if os.environ.get("LLM_BASE_URL"):
+            env["LLM_BASE_URL"] = os.environ["LLM_BASE_URL"]
+        env["OPENHANDS_SUPPRESS_BANNER"] = "1"
+        return env
+
+    def parse_output(self, stdout: str) -> dict:
+        """Parse `openhands --json` output.
+
+        The stream is JSONL events interleaved with terminal-UI noise, so we
+        keep only cleanly-parseable JSON objects. Returns:
+            {result, usage, error_code, error_detail, conversation_id}
+        - result: final agent message text ("" if none)
+        - usage: cost/token dict (read from the persisted base_state.json) or None
+        - error_code/detail: from a ConversationErrorEvent, if any
+        """
+        import json
+        conv_id = None
+        error_code = None
+        error_detail = None
+        last_agent_msg = ""
+        finish_msg = ""
+        for line in (stdout or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if conv_id is None and line.startswith("Conversation ID:"):
+                conv_id = line.split(":", 1)[1].strip()
+                continue
+            if not (line.startswith("{") and line.endswith("}")):
+                continue
+            try:
+                evt = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            kind = evt.get("kind")
+            if kind == "ConversationErrorEvent":
+                error_code = evt.get("code")
+                error_detail = str(evt.get("detail", ""))[:500]
+            elif kind == "MessageEvent" and evt.get("source") == "agent":
+                msg = evt.get("llm_message") or {}
+                parts = msg.get("content") or []
+                text = "".join(
+                    p.get("text", "") for p in parts
+                    if isinstance(p, dict) and p.get("type") == "text"
+                )
+                if text.strip():
+                    last_agent_msg = text
+            elif kind == "ActionEvent":
+                # Some models (notably Gemini) end the task with a FinishAction
+                # carrying the final message, and never emit a final
+                # MessageEvent/agent. Without this, parse_output returns "" and
+                # the orchestrator wrongly treats a successful run as empty.
+                action = evt.get("action") or {}
+                if isinstance(action, dict) and action.get("kind") == "FinishAction":
+                    fm = action.get("message")
+                    if isinstance(fm, str) and fm.strip():
+                        finish_msg = fm
+        return {
+            "result": last_agent_msg or finish_msg,
+            "usage": self._read_usage(conv_id) if conv_id else None,
+            "error_code": error_code,
+            "error_detail": error_detail,
+            "conversation_id": conv_id,
+        }
+
+    @staticmethod
+    def _read_usage(conv_id: str) -> Optional[dict]:
+        """Read token/cost from the persisted conversation state.
+
+        OpenHands does not put cost in the JSON stream; it persists it to
+        ``~/.openhands/conversations/<id>/base_state.json`` under
+        ``stats.usage_to_metrics`` (computed by its internal LiteLLM). We sum the
+        ``agent`` and ``condenser`` usages. Returns a dict shaped like ARK's
+        existing usage records, or None if unavailable.
+        """
+        import json
+        try:
+            # Production: openhands persists under the orchestrator's
+            # $HOME/.openhands (it inherits HOME), so Path.home() matches.
+            # ARK_OPENHANDS_CONV_DIR is a test-only override (unset in prod).
+            conv_root = os.environ.get("ARK_OPENHANDS_CONV_DIR")
+            base = (Path(conv_root) if conv_root
+                    else Path.home() / ".openhands" / "conversations")
+            bs = base / conv_id / "base_state.json"
+            if not bs.exists():
+                return None
+            data = json.loads(bs.read_text())
+            metrics = (data.get("stats") or {}).get("usage_to_metrics") or {}
+            cost = 0.0
+            in_tok = out_tok = cache_read = cache_write = 0
+            model = ""
+            for m in metrics.values():
+                cost += float(m.get("accumulated_cost") or 0.0)
+                tu = m.get("accumulated_token_usage") or {}
+                in_tok += int(tu.get("prompt_tokens") or 0)
+                out_tok += int(tu.get("completion_tokens") or 0)
+                cache_read += int(tu.get("cache_read_tokens") or 0)
+                cache_write += int(tu.get("cache_write_tokens") or 0)
+                model = tu.get("model") or model
+            return {
+                "model": model,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "cache_read_tokens": cache_read,
+                "cache_creation_tokens": cache_write,
+                "cost_usd": cost,
+                "duration_api_ms": 0,
+            }
+        except Exception:
+            return None
+
+
+class ClaudeCodeCLI(AgentCLI):
+    """Drive the locally-installed, subscription-authenticated `claude` CLI
+    (Claude Code) in one-shot mode. No API key involved: auth comes from
+    either an explicit long-lived token (see build_env) or this machine's
+    own `claude login` session — never from ANTHROPIC_API_KEY.
+
+    ``model_variant``, if set, is passed straight through as `--model` (a
+    raw Claude Code model name like "claude-opus-4-8"), NOT a LiteLLM
+    provider/model string.
+    """
+
+    def build_command(self, prompt: str, path_boundary: str, code_dir: Path) -> list:
+        # claude has no system-prompt flag for this use case either; fold
+        # the path restriction into the task text, same trick OpenHandsCLI
+        # uses (cli.py:270-271).
+        task = f"[SYSTEM RULE] {path_boundary}\n\n{prompt}"
+        cmd = [
+            "claude", "-p", task, "--output-format", "json",
+            "--dangerously-skip-permissions",
+        ]
+        if self.model_variant:
+            cmd += ["--model", self.model_variant]
+        return cmd
+
+    def build_env(self, code_dir: Optional[Path] = None) -> dict:
+        # ARK_CLAUDE_CODE_OAUTH_TOKEN is a process env var the orchestrator
+        # sets (only) when config.yaml has claude_oauth_token — deliberately
+        # NOT read from CLAUDE_CODE_OAUTH_TOKEN directly, so this can't
+        # accidentally pick up an unrelated token the user exported globally
+        # for their own shell use.
+        env = super().build_env()
+        token = os.environ.get("ARK_CLAUDE_CODE_OAUTH_TOKEN")
+        if token:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+        return env
+
+    def parse_output(self, stdout: str) -> dict:
+        """Parse `claude -p --output-format json` output.
+
+        Non-streaming JSON mode prints exactly one JSON object (possibly
+        preceded by banner/warning lines), shaped like:
+            {"type": "result", "subtype": "success"|"error_*",
+             "is_error": bool, "result": "<final text>", "session_id": "...",
+             "total_cost_usd": float, "usage": {...}}
+        Falls back to the raw stdout text as `result` if no line parses as
+        that shape — CLI output formats can drift across versions and this
+        must never crash the pipeline.
+        """
+        import json
+        result_obj = None
+        for line in reversed((stdout or "").splitlines()):
+            line = line.strip()
+            if not (line.startswith("{") and line.endswith("}")):
+                continue
+            try:
+                obj = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(obj, dict) and "result" in obj:
+                result_obj = obj
+                break
+
+        if result_obj is None:
+            return {
+                "result": (stdout or "").strip(), "usage": None,
+                "error_code": None, "error_detail": None, "conversation_id": None,
+            }
+
+        usage = None
+        raw_usage = result_obj.get("usage") or {}
+        if raw_usage or result_obj.get("total_cost_usd") is not None:
+            usage = {
+                "model": result_obj.get("model", "") or "",
+                "input_tokens": int(raw_usage.get("input_tokens") or 0),
+                "output_tokens": int(raw_usage.get("output_tokens") or 0),
+                "cache_read_tokens": int(raw_usage.get("cache_read_input_tokens") or 0),
+                "cache_creation_tokens": int(raw_usage.get("cache_creation_input_tokens") or 0),
+                "cost_usd": float(result_obj.get("total_cost_usd") or 0.0),
+                "duration_api_ms": int(result_obj.get("duration_api_ms") or 0),
+            }
+        is_error = bool(result_obj.get("is_error"))
+        return {
+            "result": result_obj.get("result", "") or "",
+            "usage": usage,
+            "error_code": result_obj.get("subtype") if is_error else None,
+            "error_detail": result_obj.get("result") if is_error else None,
+            "conversation_id": result_obj.get("session_id"),
+        }
+
+
+class CodexCLI(AgentCLI):
+    """Drive the locally-installed, subscription-authenticated `codex` CLI
+    in one-shot mode. No API key: relies on this machine's own `codex
+    login` session (Codex CLI has no documented portable-token equivalent
+    of `claude setup-token` at time of writing — see the design doc's Open
+    Questions — so unlike ClaudeCodeCLI there is no token to inject).
+
+    ``model_variant``, if set, is passed straight through as `--model`.
+    """
+
+    def build_command(self, prompt: str, path_boundary: str, code_dir: Path) -> list:
+        task = f"[SYSTEM RULE] {path_boundary}\n\n{prompt}"
+        # -o writes just the final agent message to a plain-text file —
+        # confirmed via `codex exec --help` and a live smoke test far more
+        # reliable than scanning Codex's JSONL event stream, whose exact
+        # per-event shape (see parse_output) is more likely to drift across
+        # versions. Stored per-instance so parse_output(), called right
+        # after execute() on this same object, knows where to read it back.
+        self._last_message_file = code_dir / ".ark_codex_last_message.txt"
+        cmd = [
+            "codex", "exec", task, "--json",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-o", str(self._last_message_file),
+        ]
+        if self.model_variant:
+            cmd += ["--model", self.model_variant]
+        return cmd
+
+    def parse_output(self, stdout: str) -> dict:
+        """Parse `codex exec --json -o <file>` output.
+
+        Primary source of truth is the ``-o`` file (just the final message,
+        plain text — confirmed via a live run). The JSONL stream on stdout
+        is only used as a fallback (in case ``-o`` didn't produce a file for
+        some reason) and as the source for the thread id + token usage; a
+        live run showed events shaped like:
+            {"type": "thread.started", "thread_id": "..."}
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "..."}}
+            {"type": "turn.completed", "usage": {"input_tokens": N, "cached_input_tokens": N, "output_tokens": N}}
+        Codex has no per-call dollar cost to report (flat subscription, not
+        metered) — ``usage.cost_usd`` is always 0.0; token counts are purely
+        informational (the spend-gate is skipped for this runtime, see
+        ark/engines/__init__.py). Falls back to the raw stdout text if
+        nothing recognizable is found — this must never crash the pipeline.
+        """
+        import json
+
+        conv_id = None
+        fallback_text = ""
+        usage = None
+        for line in (stdout or "").splitlines():
+            line = line.strip()
+            if not (line.startswith("{") and line.endswith("}")):
+                continue
+            try:
+                evt = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(evt, dict):
+                continue
+            if evt.get("type") == "thread.started":
+                conv_id = evt.get("thread_id")
+            item = evt.get("item") if isinstance(evt.get("item"), dict) else None
+            if item and item.get("type") == "agent_message":
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    fallback_text = text
+            if evt.get("type") == "turn.completed":
+                raw_usage = evt.get("usage") or {}
+                if raw_usage:
+                    usage = {
+                        "model": self.model_variant or "",
+                        "input_tokens": int(raw_usage.get("input_tokens") or 0),
+                        "output_tokens": int(raw_usage.get("output_tokens") or 0),
+                        "cache_read_tokens": int(raw_usage.get("cached_input_tokens") or 0),
+                        "cache_creation_tokens": 0,
+                        "cost_usd": 0.0,
+                        "duration_api_ms": 0,
+                    }
+
+        result = ""
+        last_message_file = getattr(self, "_last_message_file", None)
+        if last_message_file is not None:
+            try:
+                result = last_message_file.read_text().strip()
+            except OSError:
+                result = ""
+
+        if not result:
+            result = fallback_text or (stdout or "").strip()
+
+        return {
+            "result": result, "usage": usage,
+            "error_code": None, "error_detail": None, "conversation_id": conv_id,
+        }
+
+
+def get_cli_for_model(model: str, variant: Optional[str] = None,
+                       agent_runtime: str = "openhands") -> AgentCLI:
+    """Return the agent runtime for this project.
+
+    ``agent_runtime`` selects the backend: "openhands" (default; any
+    LiteLLM provider via API key), "claude_code" (local `claude` CLI,
+    subscription auth), or "codex" (local `codex` CLI, subscription auth).
+    """
+    if agent_runtime == "claude_code":
+        return ClaudeCodeCLI(model, variant)
+    if agent_runtime == "codex":
+        return CodexCLI(model, variant)
+    return OpenHandsCLI(model, variant or model)
